@@ -652,10 +652,31 @@ public class CompensatedWorld implements PacketWorld {
 
     public void addToCache(Column chunk, int chunkX, int chunkZ, TileEntity[] tileEntities) {
         long chunkPosition = chunkPositionToLong(chunkX, chunkZ);
+        // Pre-compute the hash on this thread so we don't block the game thread
+        long hash = ac.grim.grimac.utils.chunks.GlobalChunkCache.calculateHash(chunk.chunks(), chunkX, chunkZ);
+
         player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
-            chunks.put(chunkPosition, chunk);
-            player.compensatedGeysers.addChunkToCache(chunk, tileEntities, minHeight);
+            // Register in the global cache; if an identical column already exists,
+            // we get back the existing shared array — saving memory across players.
+            ac.grim.grimac.utils.chunks.GlobalChunkCache.SharedColumn shared =
+                ac.grim.grimac.utils.chunks.GlobalChunkCache.getInstance().getOrCreate(hash, chunkX, chunkZ, chunk.chunks(), player);
+
+            // Use the shared array if available, otherwise fall back to the column's own array
+            Column toStore = shared != null
+                ? new Column(chunkX, chunkZ, shared.getChunks(), chunk.transaction())
+                : chunk;
+            chunks.put(chunkPosition, toStore);
+            player.compensatedGeysers.addChunkToCache(toStore, tileEntities, minHeight);
         });
+    }
+
+    public void clearChunks() {
+        // Notify global cache that this player no longer owns any chunks
+        for (Column column : chunks.values()) {
+            long hash = ac.grim.grimac.utils.chunks.GlobalChunkCache.calculateHash(column.chunks(), column.x(), column.z());
+            ac.grim.grimac.utils.chunks.GlobalChunkCache.getInstance().removeOwner(hash, player);
+        }
+        chunks.clear();
     }
 
     public StateType getBlockType(double x, double y, double z) {
@@ -740,6 +761,9 @@ public class CompensatedWorld implements PacketWorld {
         player.latencyUtils.addRealTimeTask(player.lastTransactionSent.get(), () -> {
             Column column = chunks.remove(chunkPosition);
             if (column != null) {
+                // Decrement reference count in global cache
+                long hash = ac.grim.grimac.utils.chunks.GlobalChunkCache.calculateHash(column.chunks(), chunkX, chunkZ);
+                ac.grim.grimac.utils.chunks.GlobalChunkCache.getInstance().removeOwner(hash, player);
                 player.compensatedGeysers.removeChunk(chunkX, chunkZ, column.chunks().length);
             }
         });
